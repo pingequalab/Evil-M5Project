@@ -96,7 +96,15 @@ typedef struct {
 
 // --- Serial routing ---
 HardwareSerial SerialUART(1);
+enum CmdOrigin : uint8_t { ORIGIN_NONE = 0, ORIGIN_USB, ORIGIN_UART };
+static CmdOrigin currentCmdOrigin = ORIGIN_NONE;
+static const size_t kMaxSerialLineLen = 512;
 static String serialLineUsb, serialLineUart;
+static bool serialUsbOverflow  = false;
+static bool serialUartOverflow = false;
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+static bool usbTxStalled       = false;
+#endif
 static Preferences prefs;
 
 // --- Feature flags ---
@@ -200,15 +208,18 @@ static uint8_t BOARD_ID           = 1;
 
 // --- MULTI mode: fragment queue ---
 static fragment_queue_item_t fragmentQueue[FRAGMENT_QUEUE_SIZE];
-static int  fragmentQueueStart      = 0;
-static int  fragmentQueueEnd        = 0;
-static bool isSending               = false;
-static bool waitingForSendCompletion = false;
+static int           fragmentQueueStart       = 0;
+static int           fragmentQueueEnd         = 0;
+static volatile bool isSending                = false;
+static volatile bool waitingForSendCompletion = false;
+static volatile bool espNowTxDone             = false;
+static volatile bool espNowTxOk               = false;
+static const unsigned long kWardTxPaceMs      = 15;
 
 // --- MULTI mode: handshake capture state ---
-static bool    firstEAPOLCaptured  = false;
-static bool    beaconCaptured      = false;
-static bool    allFramesCollected  = false;
+static volatile bool firstEAPOLCaptured  = false;
+static volatile bool beaconCaptured      = false;
+static volatile bool allFramesCollected  = false;
 static uint8_t apBSSID[6];
 static uint8_t eapolFrames[4][MAX_FRAME_SIZE];
 static int     eapolFrameLengths[4];
@@ -367,9 +378,9 @@ static void resetState() {
 // 6. FORWARD DECLARATIONS
 // ─────────────────────────────────────────────
 static void maybeSniffHandshakeAfterDeauth(bool didDeauth, uint8_t ch);
+static void dispatchCapturedHandshake(uint8_t captureCh);
 static void sendEvt(const CmdFrame &cmd, const String &type, const String &payload);
 static void sendListFramed(const CmdFrame &cmd);
-static void sendNextFragment();
 static void updateBandModeFromActiveChannels();
 
 
@@ -392,28 +403,63 @@ inline void flashLed(uint32_t c, uint16_t t) {
 // ─────────────────────────────────────────────
 // 8. SERIAL ROUTING
 // ─────────────────────────────────────────────
-static void outPrint(const String &v)        { Serial.print(v);   SerialUART.print(v);   }
-static void outPrint(const char *v)          { Serial.print(v);   SerialUART.print(v);   }
-static void outPrint(char v)                 { Serial.print(v);   SerialUART.print(v);   }
-static void outPrint(int v)                  { Serial.print(v);   SerialUART.print(v);   }
-static void outPrint(unsigned int v)         { Serial.print(v);   SerialUART.print(v);   }
-static void outPrint(long v)                 { Serial.print(v);   SerialUART.print(v);   }
-static void outPrint(unsigned long v)        { Serial.print(v);   SerialUART.print(v);   }
-static void outPrintln()                     { Serial.println();  SerialUART.println();  }
-static void outPrintln(const String &v)      { Serial.println(v); SerialUART.println(v); }
-static void outPrintln(const char *v)        { Serial.println(v); SerialUART.println(v); }
-static void outPrintln(int v)                { Serial.println(v); SerialUART.println(v); }
-static void outPrintln(unsigned int v)       { Serial.println(v); SerialUART.println(v); }
-static void outPrintln(long v)               { Serial.println(v); SerialUART.println(v); }
-static void outPrintln(unsigned long v)      { Serial.println(v); SerialUART.println(v); }
+static void outWriteRaw(const char *s, size_t len) {
+  if (s == nullptr || len == 0) return;
+  // Always deliver to UART1 first so UART master responses are never delayed by USB.
+  SerialUART.write((const uint8_t *)s, len);
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  // Backpressure circuit-breaker for HWCDC (256B TX ring):
+  // - Healthy USB host drains within 1-2ms, so normal Serial.write() delivers complete lines.
+  // - On ORIGIN_UART, never block on USB if ring is full; trip usbTxStalled immediately.
+  // - Once stalled (host plugged in but not reading), skip USB in 0ms until host drains >=192B
+  //   or sends a new USB command.
+  if (currentCmdOrigin == ORIGIN_USB) {
+    usbTxStalled = false;
+    Serial.write((const uint8_t *)s, len);
+    return;
+  }
+  if (usbTxStalled) {
+    if (Serial.availableForWrite() < 192) return;
+    usbTxStalled = false;
+  }
+  if (currentCmdOrigin == ORIGIN_UART && (size_t)Serial.availableForWrite() < len) {
+    usbTxStalled = true;
+    return;
+  }
+  size_t written = Serial.write((const uint8_t *)s, len);
+  if (written < len) {
+    usbTxStalled = true;
+  }
+#else
+  Serial.write((const uint8_t *)s, len);
+#endif
+}
+
+static void outPrint(const String &v)        { outWriteRaw(v.c_str(), v.length()); }
+static void outPrint(const char *v)          { if (v) outWriteRaw(v, strlen(v)); }
+static void outPrint(char v)                 { outWriteRaw(&v, 1); }
+static void outPrint(int v)                  { char b[16]; int n = snprintf(b, sizeof(b), "%d", v);  if (n > 0) outWriteRaw(b, (size_t)n); }
+static void outPrint(unsigned int v)         { char b[16]; int n = snprintf(b, sizeof(b), "%u", v);  if (n > 0) outWriteRaw(b, (size_t)n); }
+static void outPrint(long v)                 { char b[24]; int n = snprintf(b, sizeof(b), "%ld", v); if (n > 0) outWriteRaw(b, (size_t)n); }
+static void outPrint(unsigned long v)        { char b[24]; int n = snprintf(b, sizeof(b), "%lu", v); if (n > 0) outWriteRaw(b, (size_t)n); }
+static void outPrintln()                     { outWriteRaw("\r\n", 2); }
+static void outPrintln(const String &v)      { outPrint(v); outPrintln(); }
+static void outPrintln(const char *v)        { outPrint(v); outPrintln(); }
+static void outPrintln(int v)                { outPrint(v); outPrintln(); }
+static void outPrintln(unsigned int v)       { outPrint(v); outPrintln(); }
+static void outPrintln(long v)               { outPrint(v); outPrintln(); }
+static void outPrintln(unsigned long v)      { outPrint(v); outPrintln(); }
 
 static void outPrintf(const char *fmt, ...) {
   char buf[256];
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, ap);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
-  outPrint(buf);
+  if (n > 0) {
+    size_t len = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1);
+    outWriteRaw(buf, len);
+  }
 }
 
 
@@ -434,6 +480,21 @@ static bool parseMac(const String &s, uint8_t out[6]) {
              &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) return false;
   for (int i = 0; i < 6; i++) out[i] = (uint8_t)v[i];
   return true;
+}
+
+static void sanitizeSsid(const String &raw, char *out, size_t outCap) {
+  if (outCap == 0) return;
+  size_t n = raw.length();
+  if (n >= outCap) n = outCap - 1;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = (unsigned char)raw[i];
+    if (c == ',' || c == '\r' || c == '\n' || c < 0x20 || c == 0x7F) {
+      out[i] = ' ';
+    } else {
+      out[i] = (char)c;
+    }
+  }
+  out[n] = '\0';
 }
 
 static const char *security_to_string(wifi_auth_mode_t m) {
@@ -635,6 +696,11 @@ static void setChannelsFromRefScanForBssid(const uint8_t *bssid) {
 // ─────────────────────────────────────────────
 // 13. ESP-NOW  (generic / wardriving)
 // ─────────────────────────────────────────────
+static void onDataSent(const wifi_tx_info_t *, esp_now_send_status_t status) {
+  espNowTxOk   = (status == ESP_NOW_SEND_SUCCESS);
+  espNowTxDone = true;
+}
+
 static bool ensureEspNow() {
   if (espNowReady) return true;
   setBandForChannel(kEspNowTxChannel);
@@ -646,6 +712,7 @@ static bool ensureEspNow() {
     }
     espNowInited = true;
   }
+  esp_now_register_send_cb(onDataSent);
   memset(&peerInfo, 0, sizeof(peerInfo));
   memcpy(peerInfo.peer_addr, espNowPeerMac, 6);
   peerInfo.channel = 0;
@@ -664,14 +731,25 @@ static bool ensureEspNow() {
   return true;
 }
 
+static bool sendWardApOnCurrentCh1(const struct_message &msg) {
+  espNowTxDone = false;
+  espNowTxOk   = false;
+  unsigned long t0 = millis();
+  if (esp_now_send(espNowPeerMac, (const uint8_t *)&msg, sizeof(msg)) != ESP_OK) {
+    return false;
+  }
+  while (!espNowTxDone && (millis() - t0 < 15UL)) {
+    delay(1);
+  }
+  return espNowTxDone && espNowTxOk;
+}
+
 static void sendEspNowAp(const struct_message &msg, uint8_t scanCh) {
   if (!ensureEspNow()) return;
-  // Always TX on ch1 (2.4 GHz), then restore scan channel/band.
+  // Always TX on ch1 (2.4 GHz), wait for async TX callback before restoring band/channel.
   setBandForChannel(kEspNowTxChannel);
   esp_wifi_set_channel(kEspNowTxChannel, WIFI_SECOND_CHAN_NONE);
-  esp_now_send(espNowPeerMac, (const uint8_t *)&msg, sizeof(msg));
-  // FIX3: 15 ms for async TX to complete before band switch.
-  delay(1);
+  sendWardApOnCurrentCh1(msg);
   setBandForChannel(scanCh);
   esp_wifi_set_channel(scanCh, WIFI_SECOND_CHAN_NONE);
 }
@@ -708,40 +786,29 @@ static void enqueueFragment(const uint8_t *data, size_t len) {
   fragmentQueueEnd = next;
 }
 
-static void sendNextFragment() {
-  // Always TX ESP-NOW on ch1 (2.4 GHz), regardless of capture channel.
-  setBandForChannel(1);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-  while (fragmentQueueStart != fragmentQueueEnd) {
+static void sendQueuedFragmentsOnCh1() {
+  while (fragmentQueueStart != fragmentQueueEnd && scanRunning) {
     size_t len = fragmentQueue[fragmentQueueStart].len;
     if (len == 0 || len > ESPNOW_MAX_DATA_LEN) {
       fragmentQueueStart = (fragmentQueueStart + 1) % FRAGMENT_QUEUE_SIZE;
       continue;
     }
-    isSending = true;
+    isSending    = true;
+    espNowTxDone = false;
+    espNowTxOk   = false;
     esp_err_t res = esp_now_send(broadcastAddress, fragmentQueue[fragmentQueueStart].data, len);
-    if (res == ESP_OK) return;
-    outPrintf("esp_now_send error %s (%d)\n", esp_err_to_name(res), res);
+    if (res != ESP_OK) {
+      outPrintf("esp_now_send error %s (%d)\n", esp_err_to_name(res), res);
+    } else {
+      unsigned long t0 = millis();
+      while (!espNowTxDone && (millis() - t0 < 50UL) && scanRunning) {
+        delay(1);
+      }
+    }
     fragmentQueueStart = (fragmentQueueStart + 1) % FRAGMENT_QUEUE_SIZE;
   }
   isSending = false;
-}
-
-static void onDataSent(const wifi_tx_info_t *, esp_now_send_status_t status) {
-  fragmentQueueStart = (fragmentQueueStart + 1) % FRAGMENT_QUEUE_SIZE;
-  if (fragmentQueueStart == fragmentQueueEnd) {
-    isSending = false;
-    waitingForSendCompletion = false;
-    esp_wifi_set_promiscuous(false);
-    resetCaptureState();
-    // FIX2: restore scan band/channel after TX.
-    uint8_t restoreCh = channelsToHop[currentHopIndex];
-    setBandForChannel(restoreCh);
-    esp_wifi_set_channel(restoreCh, WIFI_SECOND_CHAN_NONE);
-    setLed(C_WHITE);
-  } else {
-    sendNextFragment();
-  }
+  waitingForSendCompletion = false;
 }
 
 static void pushFragment(uint8_t frag, bool last, uint8_t boardID,
@@ -818,7 +885,7 @@ static int getEAPOLMessageNumber(const uint8_t *pl, int len) {
   bool     hasQoS  = (fc & 0x0080);
   int      hdr_len = 24 + (hasQoS ? 2 : 0);
   int      eapol   = hdr_len + 8;
-  if (len < eapol + 6) return -1;
+  if (len < eapol + 7) return -1;
   const uint8_t *ep        = pl + eapol;
   uint16_t       key_info  = (ep[5] << 8) | ep[6];
   bool install = key_info & (1 << 6);
@@ -843,6 +910,7 @@ static void wifi_sniffer_packet_handler(void *buf, wifi_promiscuous_pkt_type_t) 
   auto          *pkt  = (wifi_promiscuous_pkt_t *)buf;
   const uint8_t *pl   = pkt->payload;
   int            len  = pkt->rx_ctrl.sig_len;
+  if (len < 24 || len > MAX_FRAME_SIZE) return;
   uint16_t       fc   = (pl[1] << 8) | pl[0];
   uint8_t        bssid[6];
   extractBSSID(pl, fc, bssid);
@@ -859,27 +927,58 @@ static void wifi_sniffer_packet_handler(void *buf, wifi_promiscuous_pkt_type_t) 
   } else if (isBeacon(pkt) && firstEAPOLCaptured
              && mac_cmp(apBSSID, bssid) && !beaconCaptured) {
     int realLen = len - 4;
+    if (realLen <= 0 || realLen > MAX_FRAME_SIZE) return;
     memcpy(beaconFrame, pl, realLen);
     beaconFrameLength = realLen;
     beaconCaptured    = true;
   }
 
-  if (firstEAPOLCaptured && allEAPOLCaptured() && beaconCaptured && !allFramesCollected) {
+  if (firstEAPOLCaptured && allEAPOLCaptured() && beaconCaptured) {
     allFramesCollected = true;
-    outPrintln("=== 4 EAPOL + 1 Beacon -> preparation envoi ESP-NOW ===");
+  }
+}
 
-    if (!sniffSendEspNowEnabled) {
-      outPrintln("=== ESP-NOW send disabled ===");
-      esp_wifi_set_promiscuous(false);
-      resetCaptureState();
-      setLed(C_WHITE);
-      return;
+static void dispatchCapturedHandshake(uint8_t captureCh) {
+  esp_wifi_set_promiscuous(false);
+  outPrintln("=== 4 EAPOL + 1 Beacon -> preparation envoi ESP-NOW ===");
+
+  if (!sniffSendEspNowEnabled) {
+    outPrintln("=== ESP-NOW send disabled ===");
+    resetCaptureState();
+    if (captureCh > 0) {
+      setBandForChannel(captureCh);
+      esp_wifi_set_channel(captureCh, WIFI_SECOND_CHAN_NONE);
     }
+    setLed(C_WHITE);
+    return;
+  }
 
-    fragmentQueueStart = fragmentQueueEnd = 0;
-    isSending = false;
+  uint8_t actualChan = (captureCh > 0) ? captureCh : (uint8_t)WiFi.channel();
+  // Must match original slave_multi_C5 channelsListAll ordering (no ch14).
+  static const uint8_t channelsAll[] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+    36, 40, 44, 48, 52, 56, 60, 64,
+    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140,
+    149, 153, 157, 161, 165
+  };
+  BOARD_ID = 0;
+  for (size_t i = 0; i < sizeof(channelsAll); ++i)
+    if (channelsAll[i] == actualChan) { BOARD_ID = i + 1; break; }
+
+  // Switch to 2.4 GHz ch1 BEFORE initializing/sending ESP-NOW fragments,
+  // and keep global espNowInited / espNowReady flags in sync.
+  setBandForChannel(kEspNowTxChannel);
+  esp_wifi_set_channel(kEspNowTxChannel, WIFI_SECOND_CHAN_NONE);
+
+  fragmentQueueStart = fragmentQueueEnd = 0;
+  isSending = false;
+  if (espNowInited) {
     esp_now_deinit();
-    esp_now_init();
+    espNowInited = false;
+  }
+  espNowReady = false;
+  if (esp_now_init() == ESP_OK) {
+    espNowInited = true;
     esp_now_register_send_cb(onDataSent);
     if (esp_now_is_peer_exist(broadcastAddress)) esp_now_del_peer(broadcastAddress);
     esp_now_peer_info_t pi = {};
@@ -887,26 +986,26 @@ static void wifi_sniffer_packet_handler(void *buf, wifi_promiscuous_pkt_type_t) 
     pi.channel = 0;
     pi.encrypt = false;
     pi.ifidx   = WIFI_IF_STA;
-    esp_now_add_peer(&pi);
-
-    uint8_t actualChan = WiFi.channel();
-    // Must match original slave_multi_C5 channelsListAll ordering (no ch14).
-    static const uint8_t channelsAll[] = {
-      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-      36, 40, 44, 48, 52, 56, 60, 64,
-      100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140,
-      149, 153, 157, 161, 165
-    };
-    BOARD_ID = 0;
-    for (size_t i = 0; i < sizeof(channelsAll); ++i)
-      if (channelsAll[i] == actualChan) { BOARD_ID = i + 1; break; }
-
-    queueFrameFragments(beaconFrame, beaconFrameLength, BOARD_ID);
-    for (int i = 0; i < 4; ++i)
-      queueFrameFragments(eapolFrames[i], eapolFrameLengths[i], BOARD_ID);
-    waitingForSendCompletion = true;
-    sendNextFragment();
+    if (esp_now_add_peer(&pi) == ESP_OK) {
+      queueFrameFragments(beaconFrame, beaconFrameLength, BOARD_ID);
+      for (int i = 0; i < 4; ++i)
+        queueFrameFragments(eapolFrames[i], eapolFrameLengths[i], BOARD_ID);
+      waitingForSendCompletion = true;
+      sendQueuedFragmentsOnCh1();
+    } else {
+      outPrintln("ERR|ESPNOW_SNIFF|0|code=ADD_PEER_FAIL|msg=esp_now_add_peer_failed");
+    }
+    esp_now_register_send_cb(nullptr);
+  } else {
+    outPrintln("ERR|ESPNOW_SNIFF|0|code=INIT_FAIL|msg=esp_now_init_failed");
   }
+
+  resetCaptureState();
+  if (actualChan > 0) {
+    setBandForChannel(actualChan);
+    esp_wifi_set_channel(actualChan, WIFI_SECOND_CHAN_NONE);
+  }
+  setLed(C_WHITE);
 }
 
 
@@ -994,14 +1093,14 @@ static void scanOneChannelSilent(uint8_t ch) {
       ap.auth    = WiFi.encryptionType(i);
     }
   }
+  WiFi.scanDelete();
 }
 
 static void scanAllSilent() {
-  // FIX4: reset band state before channel=0 sweep to avoid missing 2.4/5 GHz APs.
+  // Enable dual-band AUTO mode before channel=0 sweep so both 2.4 GHz and 5 GHz APs are scanned.
   refScanCount = 0;
   refScanMs    = millis();
-  esp_wifi_set_band(WIFI_BAND_2G);
-  esp_wifi_set_band(WIFI_BAND_5G);
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
   int n = WiFi.scanNetworks(false, true, false, 800, 0);
   for (int i = 0; i < n && refScanCount < MAX_APS; ++i) {
     ApInfo &ap = refScan[refScanCount++];
@@ -1012,6 +1111,7 @@ static void scanAllSilent() {
     ap.channel = (uint8_t)WiFi.channel(i);
     ap.auth    = WiFi.encryptionType(i);
   }
+  WiFi.scanDelete();
   lastScanCount = 0;
   for (size_t i = 0; i < refScanCount && lastScanCount < MAX_APS; ++i)
     lastScan[lastScanCount++] = refScan[i];
@@ -1098,6 +1198,7 @@ static void performScanDeauth(bool allowDeauth) {
       didDeauth = true;
     }
   }
+  WiFi.scanDelete();
   setLed(C_OFF);
   channelIndex = (channelIndex + 1) % activeChannelCount;
   t_lastScan   = millis();
@@ -1120,23 +1221,39 @@ static int performScanOneChannel(bool sendOverEspNow, const CmdFrame *origin) {
   int sent = 0;
 
   if (n > 0) {
+    bool txChannelReady = false;
+    unsigned long lastTxMs = 0;
     for (int i = 0; i < n; ++i) {
       const uint8_t *bssid = WiFi.BSSID(i);
       if (already_seen(bssid)) continue;
-      save_mac(bssid);
       if (sendOverEspNow) {
+        if (!txChannelReady) {
+          if (!ensureEspNow()) break;
+          // Single switch to 2.4 GHz ch1 for all APs found on this channel.
+          setBandForChannel(kEspNowTxChannel);
+          esp_wifi_set_channel(kEspNowTxChannel, WIFI_SECOND_CHAN_NONE);
+          txChannelReady = true;
+        } else {
+          unsigned long elapsed = millis() - lastTxMs;
+          if (elapsed < kWardTxPaceMs) delay(kWardTxPaceMs - elapsed);
+        }
         struct_message msg = {};
         WiFi.BSSIDstr(i).toCharArray(msg.bssid, sizeof(msg.bssid));
-        WiFi.SSID(i).toCharArray(msg.ssid, sizeof(msg.ssid));
+        sanitizeSsid(WiFi.SSID(i), msg.ssid, sizeof(msg.ssid));
         authToShortString(WiFi.encryptionType(i)).toCharArray(msg.encryptionType, sizeof(msg.encryptionType));
         msg.channel = (int32_t)WiFi.channel(i);
         msg.rssi    = (int32_t)WiFi.RSSI(i);
         msg.boardID = (int)ch;
-        sendEspNowAp(msg, kEspNowTxChannel);   // stay on TX ch after send; next iteration sets scan ch
-        sent++;
-        outPrintf("WARD|scan_ch=%u|ap_ch=%ld|rssi=%ld|enc=%s|bssid=%s|ssid=%s\n",
-                  (unsigned)ch, (long)msg.channel, (long)msg.rssi,
-                  msg.encryptionType, msg.bssid, msg.ssid);
+        lastTxMs = millis();
+        if (sendWardApOnCurrentCh1(msg)) {
+          save_mac(bssid);
+          sent++;
+          outPrintf("WARD|scan_ch=%u|ap_ch=%ld|rssi=%ld|enc=%s|bssid=%s|ssid=%s\n",
+                    (unsigned)ch, (long)msg.channel, (long)msg.rssi,
+                    msg.encryptionType, msg.bssid, msg.ssid);
+        }
+      } else {
+        save_mac(bssid);
       }
     }
   }
@@ -1153,6 +1270,7 @@ static int performScanOneChannel(bool sendOverEspNow, const CmdFrame *origin) {
 
 static int performFullScanAllChannels(bool sendOverEspNow, const CmdFrame &origin) {
   setLed(C_BLUE);
+  esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
   int n    = WiFi.scanNetworks(false, true, false, 900, 0);
   int sent = 0;
   if (n > 0 && sendOverEspNow) {
@@ -1162,7 +1280,7 @@ static int performFullScanAllChannels(bool sendOverEspNow, const CmdFrame &origi
       save_mac(bssid);
       struct_message msg = {};
       WiFi.BSSIDstr(i).toCharArray(msg.bssid, sizeof(msg.bssid));
-      WiFi.SSID(i).toCharArray(msg.ssid, sizeof(msg.ssid));
+      sanitizeSsid(WiFi.SSID(i), msg.ssid, sizeof(msg.ssid));
       authToShortString(WiFi.encryptionType(i)).toCharArray(msg.encryptionType, sizeof(msg.encryptionType));
       msg.channel = (int32_t)WiFi.channel(i);
       msg.rssi    = (int32_t)WiFi.RSSI(i);
@@ -1214,9 +1332,7 @@ static void maybeSniffHandshakeAfterDeauth(bool didDeauth, uint8_t ch) {
     setLed(C_OFF);
     return;
   }
-  while ((isSending || waitingForSendCompletion) && scanRunning) delay(1);
-  setBandForChannel(ch);
-  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  dispatchCapturedHandshake(ch);
 }
 
 static void sniffOnlyOneChannel(uint8_t ch) {
@@ -1237,7 +1353,7 @@ static void sniffOnlyOneChannel(uint8_t ch) {
     setLed(C_OFF);
     return;
   }
-  while ((isSending || waitingForSendCompletion) && scanRunning) delay(1);
+  dispatchCapturedHandshake(ch);
   setLed(C_OFF);
 }
 
@@ -1285,9 +1401,11 @@ static void multiLoop() {
 
     if (!allFramesCollected) {
       outPrintln("=== Timeout sniff. ===");
+      esp_wifi_set_promiscuous(false);
       resetCaptureState();
+    } else {
+      dispatchCapturedHandshake(ch);
     }
-    while (isSending || waitingForSendCompletion) delay(1);
   } else {
     outPrintln("No AP on channel " + String(ch));
     setLed(C_CYAN);
@@ -1527,6 +1645,7 @@ static void handleCommand(const String &line) {
   if (upper.startsWith("WARD ") || (framed && frame.type.equalsIgnoreCase("WARD"))) {
     String a = framed ? payloadGet(frame.payload, "state") : cmd.substring(5);
     a.trim(); a.toUpperCase();
+    if (a != "ON" && a != "OFF") { err("BAD_ARG", "ON/OFF"); return; }
     wardEnabled = (a == "ON");
     if (wardEnabled) { deauthEnabled = false; sniffEnabled = false; }
     if (framed) ack("state=" + String(wardEnabled ? "ON" : "OFF"));
@@ -1554,7 +1673,9 @@ static void handleCommand(const String &line) {
     int    offset = upper.startsWith("SNIFF_SEND ") ? 11 : 6;
     String a      = cmd.substring(offset);
     a.trim(); a.toUpperCase();
+    if (a != "ON" && a != "OFF") { err("BAD_ARG", "ON/OFF"); return; }
     sniffEnabled = sniffSendEspNowEnabled = (a == "ON");
+    if (sniffEnabled) wardEnabled = false;
     if (framed) ack("state=" + String(sniffEnabled ? "ON" : "OFF"));
     else { outPrint("Sniff: "); outPrintln(sniffEnabled ? "ON" : "OFF"); }
     saveState(); return;
@@ -1581,7 +1702,9 @@ static void handleCommand(const String &line) {
   // DEAUTH ON|OFF
   if (upper.startsWith("DEAUTH ")) {
     String a = cmd.substring(7); a.trim(); a.toUpperCase();
+    if (a != "ON" && a != "OFF") { err("BAD_ARG", "ON/OFF"); return; }
     deauthEnabled = (a == "ON");
+    if (deauthEnabled) wardEnabled = false;
     if (framed) ack("state=" + a);
     else { outPrint("Deauth: "); outPrintln(deauthEnabled ? "ON" : "OFF"); }
     saveState(); return;
@@ -1723,13 +1846,45 @@ static void handleCommand(const String &line) {
 static void readSerialLines() {
   while (Serial.available()) {
     char c = Serial.read();
-    if      (c == '\n') { handleCommand(serialLineUsb);  serialLineUsb  = ""; }
-    else if (c != '\r')   serialLineUsb  += c;
+    if (c == '\n') {
+      if (serialUsbOverflow) {
+        currentCmdOrigin = ORIGIN_USB;
+        outPrintln("ERR LINE_TOO_LONG");
+        currentCmdOrigin = ORIGIN_NONE;
+      } else {
+        currentCmdOrigin = ORIGIN_USB;
+        handleCommand(serialLineUsb);
+        currentCmdOrigin = ORIGIN_NONE;
+      }
+      serialLineUsb = "";
+      serialUsbOverflow = false;
+    } else if (c != '\r') {
+      if (!serialUsbOverflow) {
+        if (serialLineUsb.length() < kMaxSerialLineLen) serialLineUsb += c;
+        else { serialLineUsb = ""; serialUsbOverflow = true; }
+      }
+    }
   }
   while (SerialUART.available()) {
     char c = SerialUART.read();
-    if      (c == '\n') { handleCommand(serialLineUart); serialLineUart = ""; }
-    else if (c != '\r')   serialLineUart += c;
+    if (c == '\n') {
+      if (serialUartOverflow) {
+        currentCmdOrigin = ORIGIN_UART;
+        outPrintln("ERR LINE_TOO_LONG");
+        currentCmdOrigin = ORIGIN_NONE;
+      } else {
+        currentCmdOrigin = ORIGIN_UART;
+        handleCommand(serialLineUart);
+        currentCmdOrigin = ORIGIN_NONE;
+      }
+      serialLineUart = "";
+      serialUartOverflow = false;
+    } else if (c != '\r') {
+      if (!serialUartOverflow) {
+        if (serialLineUart.length() < kMaxSerialLineLen) serialLineUart += c;
+        else { serialLineUart = ""; serialUartOverflow = true; }
+      }
+    }
   }
 }
 
@@ -1739,6 +1894,9 @@ static void readSerialLines() {
 // ─────────────────────────────────────────────
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(5);
+#endif
   SerialUART.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN);
   led.begin();
   led.setBrightness(63);
